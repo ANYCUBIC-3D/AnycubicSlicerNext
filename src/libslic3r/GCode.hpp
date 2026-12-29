@@ -4,6 +4,7 @@
 #include "libslic3r.h"
 #include "ExPolygon.hpp"
 #include "GCodeWriter.hpp"
+#include "SkipFootprint.hpp"
 #include "Layer.hpp"
 #include "Point.hpp"
 #include "PlaceholderParser.hpp"
@@ -515,6 +516,7 @@ private:
     bool                                m_enable_cooling_markers;
     
     bool m_enable_exclude_object;
+    std::map<const PrintObject *, std::vector<SkipFootprint>> m_skip_parts;
     std::vector<size_t> m_label_objects_ids;
     std::string _encode_label_ids_to_base64(std::vector<size_t> ids);
     // ORCA: Add support for role based fan speed control
