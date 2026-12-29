@@ -2029,6 +2029,30 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
 
     file.write_format("; EXECUTABLE_BLOCK_START\n");
 
+    m_skip_parts.clear();
+    for (const PrintObject *obj : print.objects()) {
+        if (obj->model_object()->name.rfind("SKIP_PARTS_", 0) != 0)
+            continue;
+        if (!m_enable_exclude_object || print.is_BBL_printer() || print.config().gcode_flavor.value != gcfKlipper ||
+            print.config().print_sequence != PrintSequence::ByObject || !print.config().use_relative_e_distances ||
+            print.extruders().size() != 1 || print.has_wipe_tower() || obj->has_brim() || obj->support_layers().size() ||
+            print.calib_params().mode != CalibMode::Calib_None)
+            throw Slic3r::RuntimeError("SKIP_PARTS_ requires Klipper, Exclude objects, By object, relative E, one filament, "
+                                       "no supports, brim, calibration or wipe tower.");
+        auto &parts = m_skip_parts[obj];
+        for (const auto *volume : obj->model_object()->volumes) {
+            if (!volume->is_model_part())
+                throw Slic3r::RuntimeError("SKIP_PARTS_ requires plain model parts only.");
+            const auto box = volume->mesh().transformed_bounding_box(obj->trafo_centered() * volume->get_matrix());
+            const SkipFootprint part{box.min.x(), box.min.y(), box.max.x(), box.max.y()};
+            for (const auto &other : parts)
+                if (!part.separate(other))
+                    throw Slic3r::RuntimeError("SKIP_PARTS_ requires over 1 mm between XY bounding boxes.");
+            parts.push_back(part);
+        }
+        if (parts.size() < 2)
+            throw Slic3r::RuntimeError("SKIP_PARTS_ needs separate model volumes in one assembly.");
+    }
     // SoftFever
     if( m_enable_exclude_object)
         file.write(set_object_info(&print));
@@ -4264,7 +4288,9 @@ LayerResult GCode::process_layer(
                              std::to_string(inst.id) + "\n";
                 }
                 // exclude objects
-                if (m_enable_exclude_object) {
+                const auto part_it = m_skip_parts.find(&instance_to_print.print_object);
+                const bool split_labels = part_it != m_skip_parts.end();
+                if (m_enable_exclude_object && !split_labels) {
                     if (is_BBL_Printer()) {
                         m_writer.set_object_start_str(
                             std::string("; start printing object, unique label id: ") +
@@ -4346,6 +4372,23 @@ LayerResult GCode::process_layer(
                 // Sequential tool path ordering of multiple parts within the same object, aka. perimeter tracking (#5511)
                 for (ObjectByExtruder::Island &island : instance_to_print.object_by_extruder.islands) {
                     const auto& by_region_specific = is_anything_overridden ? island.by_region_per_copy(by_region_per_copy_cache, static_cast<unsigned int>(instance_to_print.instance_id), extruder_id, print_wipe_extrusions != 0) : island.by_region;
+                    std::string part_name;
+                    if (split_labels) {
+                        if (by_region_specific.empty())
+                            continue;
+                        const auto &islands = instance_to_print.object_by_extruder.islands;
+                        const size_t index = &island - islands.data();
+                        if (!layer_to_print.object_layer || index >= layer_to_print.object_layer->lslices_bboxes.size())
+                            throw Slic3r::RuntimeError("SKIP_PARTS_ found an unassigned extrusion.");
+                        const auto &b = layer_to_print.object_layer->lslices_bboxes[index];
+                        const auto &parts = part_it->second;
+                        const int owner = SkipFootprint::owner(parts.data(), int(parts.size()),
+                            {unscaled(b.min.x()), unscaled(b.min.y()), unscaled(b.max.x()), unscaled(b.max.y())});
+                        if (owner < 0)
+                            throw Slic3r::RuntimeError("SKIP_PARTS_ cannot assign this island to one part.");
+                        part_name = get_instance_name(&instance_to_print.print_object, inst.id) + "_part_" + std::to_string(owner + 1);
+                        m_writer.set_object_start_str("EXCLUDE_OBJECT_START NAME=" + part_name + "\n");
+                    }
                     //BBS: add brim by obj by extruder
                     if (first_layer) {
                         if (this->m_objsWithBrim.find(instance_to_print.print_object.id()) != this->m_objsWithBrim.end() && !print_wipe_extrusions) {
@@ -4403,6 +4446,12 @@ LayerResult GCode::process_layer(
                     }
                     // ironing
                     gcode += this->extrude_infill(print,by_region_specific, true);
+                    if (split_labels) {
+                        if (m_writer.is_object_start_str_empty())
+                            m_writer.set_object_end_str("EXCLUDE_OBJECT_END NAME=" + part_name + "\n");
+                        else
+                            m_writer.set_object_start_str("");
+                    }
                 }
 
                 if (this->config().gcode_label_objects) {
@@ -4415,7 +4464,7 @@ LayerResult GCode::process_layer(
                 // Don't set m_gcode_label_objects_end if you don't had to write the m_gcode_label_objects_start.
                 if (!m_writer.is_object_start_str_empty()) {
                     m_writer.set_object_start_str("");
-                } else if (m_enable_exclude_object) {
+                } else if (m_enable_exclude_object && !split_labels) {
                     if (is_BBL_Printer()) {
                         m_writer.set_object_end_str(std::string("; stop printing object, unique label id: ") +
                                                     std::to_string(instance_to_print.label_object_id) + "\n" +
@@ -6669,6 +6718,20 @@ std::string GCode::set_object_info(Print *print) {
                 auto bbox      = inst.get_bounding_box();
                 auto center    = print->translate_to_print_space(Vec2d(bbox.center().x(), bbox.center().y()));
                 auto inst_name = get_instance_name(object, inst);
+                const auto split = m_skip_parts.find(object);
+                if (split != m_skip_parts.end()) {
+                    size_t n = 0;
+                    for (const auto &part : split->second) {
+                        const Vec2d offset = print->translate_to_print_space(inst.shift);
+                        const double x = offset.x() + part.left, y = offset.y() + part.bottom;
+                        const double u = offset.x() + part.right, v = offset.y() + part.top;
+                        gcode << "EXCLUDE_OBJECT_DEFINE NAME=" << inst_name << "_part_" << ++n
+                              << " CENTER=" << (x + u) / 2 << "," << (y + v) / 2
+                              << " POLYGON=[[" << x << "," << y << "],[" << u << "," << y << "],["
+                              << u << "," << v << "],[" << x << "," << v << "],[" << x << "," << y << "]]\n";
+                    }
+                    continue;
+                }
                 if (gflavor == gcfKlipper) {
                     gcode << "EXCLUDE_OBJECT_DEFINE NAME=" << inst_name << " CENTER=" << center.x() << "," << center.y()
                           << " POLYGON=" << polygon_to_string(inst.get_convex_hull_2d(), print) << "\n";
